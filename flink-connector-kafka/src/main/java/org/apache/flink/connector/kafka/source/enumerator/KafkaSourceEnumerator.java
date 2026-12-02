@@ -35,10 +35,12 @@ import org.apache.flink.util.FlinkRuntimeException;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.KafkaAdminClient;
 import org.apache.kafka.clients.admin.ListConsumerGroupOffsetsSpec;
+import org.apache.kafka.clients.admin.ListOffsetsOptions;
 import org.apache.kafka.clients.admin.ListOffsetsResult;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.OffsetAndTimestamp;
+import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -390,6 +392,8 @@ public class KafkaSourceEnumerator
      *   <li>using timestamp for initializing offset
      *   <li>or using specified offset, but the offset is not provided for the newly discovered
      *       partitions
+     *   <li>or starting from the committed offset, see {@link #resolveStartingOffsetMarkers(Map,
+     *       PartitionOffsetsRetrieverImpl)}
      * </ul>
      *
      * <p>Otherwise offsets will be initialized by readers.
@@ -440,11 +444,76 @@ public class KafkaSourceEnumerator
             OffsetsInitializer startOffsetInitializer,
             Map<TopicPartition, Long> startingOffsets,
             Map<TopicPartition, Long> stoppingOffsets) {
-        OffsetsInitializer.PartitionOffsetsRetriever offsetsRetriever = getOffsetsRetriever();
-        startingOffsets.putAll(
-                startOffsetInitializer.getPartitionOffsets(partitions, offsetsRetriever));
+        PartitionOffsetsRetrieverImpl offsetsRetriever = getOffsetsRetriever();
+        Map<TopicPartition, Long> initializedStartingOffsets =
+                new HashMap<>(
+                        startOffsetInitializer.getPartitionOffsets(partitions, offsetsRetriever));
+        resolveStartingOffsetMarkers(initializedStartingOffsets, offsetsRetriever);
+        startingOffsets.putAll(initializedStartingOffsets);
         stoppingOffsets.putAll(
                 stoppingOffsetInitializer.getPartitionOffsets(partitions, offsetsRetriever));
+    }
+
+    /**
+     * Replaces the starting offset markers whose meaning changes over time by the offset they stand
+     * for right now, so that a split keeps one starting offset across checkpoints and
+     * re-assignments.
+     *
+     * <p>The reader only replaces a marker in its state once the split has emitted a record. Until
+     * then a marker that reaches the reader is in every checkpoint, and the reader resolves it
+     * again after a restore or after the split was added back to the enumerator. If the committed
+     * offset of the group or the end of the partition moved in between, the records in between are
+     * skipped.
+     *
+     * <p>{@link KafkaPartitionSplit#EARLIEST_OFFSET} is left to the reader, because resolving it
+     * again cannot skip a record that is still in the partition. {@link
+     * KafkaPartitionSplit#COMMITTED_OFFSET} is also left to the reader for a partition without a
+     * committed offset unless {@code auto.offset.reset} is earliest or latest, so that the consumer
+     * of the reader still applies any other strategy, such as failing for none.
+     */
+    private void resolveStartingOffsetMarkers(
+            Map<TopicPartition, Long> startingOffsets,
+            PartitionOffsetsRetrieverImpl offsetsRetriever) {
+        List<TopicPartition> startingFromCommitted = new ArrayList<>();
+        List<TopicPartition> startingFromLatest = new ArrayList<>();
+        startingOffsets.forEach(
+                (tp, startingOffset) -> {
+                    if (startingOffset == KafkaPartitionSplit.COMMITTED_OFFSET) {
+                        startingFromCommitted.add(tp);
+                    } else if (startingOffset == KafkaPartitionSplit.LATEST_OFFSET) {
+                        startingFromLatest.add(tp);
+                    }
+                });
+
+        if (!startingFromCommitted.isEmpty() && consumerGroupId != null) {
+            Map<TopicPartition, Long> committedOffsets =
+                    offsetsRetriever.committedOffsets(startingFromCommitted);
+            startingOffsets.putAll(committedOffsets);
+            startingFromCommitted.removeAll(committedOffsets.keySet());
+
+            // Without a committed offset, the consumer of the reader applies auto.offset.reset.
+            String offsetReset = properties.getProperty(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG);
+            if ("earliest".equalsIgnoreCase(offsetReset)) {
+                startingFromCommitted.forEach(
+                        tp -> startingOffsets.put(tp, KafkaPartitionSplit.EARLIEST_OFFSET));
+            } else if ("latest".equalsIgnoreCase(offsetReset)) {
+                startingFromLatest.addAll(startingFromCommitted);
+            }
+        }
+
+        if (!startingFromLatest.isEmpty()) {
+            // The consumer of the reader would seek to the end that its isolation level allows it
+            // to read, which is before the first open transaction for read_committed.
+            IsolationLevel isolationLevel =
+                    IsolationLevel.READ_COMMITTED
+                                    .toString()
+                                    .equalsIgnoreCase(
+                                            properties.getProperty(
+                                                    ConsumerConfig.ISOLATION_LEVEL_CONFIG))
+                            ? IsolationLevel.READ_COMMITTED
+                            : IsolationLevel.READ_UNCOMMITTED;
+            startingOffsets.putAll(offsetsRetriever.endOffsets(startingFromLatest, isolationLevel));
+        }
     }
 
     /**
@@ -631,7 +700,7 @@ public class KafkaSourceEnumerator
         return AdminClient.create(adminClientProps);
     }
 
-    private OffsetsInitializer.PartitionOffsetsRetriever getOffsetsRetriever() {
+    private PartitionOffsetsRetrieverImpl getOffsetsRetriever() {
         String groupId = properties.getProperty(ConsumerConfig.GROUP_ID_CONFIG);
         return new PartitionOffsetsRetrieverImpl(adminClient, groupId);
     }
@@ -790,9 +859,14 @@ public class KafkaSourceEnumerator
          */
         private Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> listOffsets(
                 Map<TopicPartition, OffsetSpec> topicPartitionOffsets) {
+            return listOffsets(topicPartitionOffsets, new ListOffsetsOptions());
+        }
+
+        private Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> listOffsets(
+                Map<TopicPartition, OffsetSpec> topicPartitionOffsets, ListOffsetsOptions options) {
             try {
                 return adminClient
-                        .listOffsets(topicPartitionOffsets)
+                        .listOffsets(topicPartitionOffsets, options)
                         .all()
                         .thenApply(
                                 result -> {
@@ -824,11 +898,19 @@ public class KafkaSourceEnumerator
 
         private Map<TopicPartition, Long> listOffsets(
                 Collection<TopicPartition> partitions, OffsetSpec offsetSpec) {
+            return listOffsets(partitions, offsetSpec, new ListOffsetsOptions());
+        }
+
+        private Map<TopicPartition, Long> listOffsets(
+                Collection<TopicPartition> partitions,
+                OffsetSpec offsetSpec,
+                ListOffsetsOptions options) {
             return listOffsets(
                             partitions.stream()
                                     .collect(
                                             Collectors.toMap(
-                                                    partition -> partition, __ -> offsetSpec)))
+                                                    partition -> partition, __ -> offsetSpec)),
+                            options)
                     .entrySet()
                     .stream()
                     .collect(
@@ -839,6 +921,16 @@ public class KafkaSourceEnumerator
         @Override
         public Map<TopicPartition, Long> endOffsets(Collection<TopicPartition> partitions) {
             return listOffsets(partitions, OffsetSpec.latest());
+        }
+
+        /**
+         * List end offsets as a consumer with the given isolation level sees them: the last stable
+         * offset for read_committed, the high watermark otherwise.
+         */
+        Map<TopicPartition, Long> endOffsets(
+                Collection<TopicPartition> partitions, IsolationLevel isolationLevel) {
+            return listOffsets(
+                    partitions, OffsetSpec.latest(), new ListOffsetsOptions(isolationLevel));
         }
 
         @Override

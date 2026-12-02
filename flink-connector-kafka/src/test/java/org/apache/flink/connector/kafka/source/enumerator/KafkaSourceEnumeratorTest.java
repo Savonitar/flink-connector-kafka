@@ -36,8 +36,13 @@ import com.google.common.collect.Iterables;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.OffsetResetStrategy;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.IntegerSerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.assertj.core.api.SoftAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -45,6 +50,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -55,15 +61,18 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.flink.connector.kafka.source.split.KafkaPartitionSplit.MIGRATED;
+import static org.apache.flink.streaming.connectors.kafka.KafkaTestBase.kafkaServer;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Unit tests for {@link KafkaSourceEnumerator}. */
@@ -468,6 +477,139 @@ public class KafkaSourceEnumeratorTest {
                     context.getSplitsAssignmentSequence().get(2).assignment());
             assertThat(enumerator.snapshotState(3L).unassignedSplits())
                     .containsExactlyInAnyOrderElementsOf(unassignedSplits);
+        }
+    }
+
+    /**
+     * A split that starts from the committed offset must carry that offset, not the marker. The
+     * reader would resolve the marker again after every restore and re-assignment that happens
+     * before the split emitted its first record, and would then start from wherever the committed
+     * offset has moved to.
+     */
+    @Test
+    public void testCommittedStartingOffsetIsResolvedByEnumerator() throws Throwable {
+        Map<TopicPartition, Long> startingOffsets =
+                discoverStartingOffsets(
+                        TOPIC1, OffsetsInitializer.committedOffsets(), new Properties());
+
+        Map<TopicPartition, Long> committedOffsets = new HashMap<>();
+        KafkaSourceTestEnv.getCommittedOffsets(KafkaSourceTestEnv.getPartitionsForTopic(TOPIC1))
+                .forEach((tp, committed) -> committedOffsets.put(tp, committed.offset()));
+        assertThat(startingOffsets).containsExactlyInAnyOrderEntriesOf(committedOffsets);
+    }
+
+    private static Stream<Arguments> startingOffsetsWithoutCommittedOffset() {
+        return Stream.of(
+                Arguments.of("earliest", KafkaPartitionSplit.EARLIEST_OFFSET),
+                Arguments.of("latest", (long) KafkaSourceTestEnv.NUM_RECORDS_PER_PARTITION),
+                // left to the reader, whose consumer fails for a partition without an offset
+                Arguments.of("none", KafkaPartitionSplit.COMMITTED_OFFSET));
+    }
+
+    @ParameterizedTest(name = "auto.offset.reset = {0}")
+    @MethodSource("startingOffsetsWithoutCommittedOffset")
+    public void testCommittedStartingOffsetWithoutCommittedOffset(
+            String offsetReset, long expectedStartingOffset) throws Throwable {
+        String topic = "no-committed-offsets-" + offsetReset + "-" + UUID.randomUUID();
+        KafkaSourceTestEnv.setupTopic(topic, false, false, KafkaSourceTestEnv::getRecordsForTopic);
+        Properties properties = new Properties();
+        properties.setProperty(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, offsetReset);
+
+        Map<TopicPartition, Long> startingOffsets =
+                discoverStartingOffsets(
+                        topic,
+                        OffsetsInitializer.committedOffsets(
+                                OffsetResetStrategy.valueOf(offsetReset.toUpperCase(Locale.ROOT))),
+                        properties);
+
+        assertThat(startingOffsets).hasSize(KafkaSourceTestEnv.NUM_PARTITIONS);
+        assertThat(startingOffsets.values()).containsOnly(expectedStartingOffset);
+    }
+
+    @Test
+    public void testLatestStartingOffsetMarkerIsResolvedByEnumerator() throws Throwable {
+        List<TopicPartition> partitions = KafkaSourceTestEnv.getPartitionsForTopic(TOPIC1);
+        Map<TopicPartition, Long> latestMarkers = new HashMap<>();
+        partitions.forEach(tp -> latestMarkers.put(tp, KafkaPartitionSplit.LATEST_OFFSET));
+
+        Map<TopicPartition, Long> startingOffsets =
+                discoverStartingOffsets(
+                        TOPIC1, OffsetsInitializer.offsets(latestMarkers), new Properties());
+
+        assertThat(startingOffsets)
+                .containsExactlyInAnyOrderEntriesOf(retriever.endOffsets(partitions));
+    }
+
+    /**
+     * Where the consumer of a reader starts for "latest" depends on its isolation level. The
+     * enumerator must resolve the same offset, or a read_committed source would skip the records of
+     * a transaction that is open when the split is created.
+     */
+    @ParameterizedTest(name = "isolation.level = {0}")
+    @CsvSource({"read_uncommitted, 2", "read_committed, 1"})
+    public void testLatestFallbackOfCommittedStartingOffsetFollowsIsolationLevel(
+            String isolationLevel, long expectedStartingOffset) throws Throwable {
+        String topic = "open-transaction-" + isolationLevel + "-" + UUID.randomUUID();
+        KafkaSourceTestEnv.createTestTopic(topic, 1, 1);
+        KafkaSourceTestEnv.produceToKafka(
+                Collections.singletonList(new ProducerRecord<>(topic, 0, "committed", 0)));
+        Properties properties = new Properties();
+        properties.setProperty(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "latest");
+        properties.setProperty(ConsumerConfig.ISOLATION_LEVEL_CONFIG, isolationLevel);
+
+        try (KafkaProducer<String, Integer> producer = createTransactionalProducer()) {
+            producer.initTransactions();
+            producer.beginTransaction();
+            producer.send(new ProducerRecord<>(topic, 0, "open", 1)).get();
+
+            Map<TopicPartition, Long> startingOffsets =
+                    discoverStartingOffsets(
+                            topic,
+                            OffsetsInitializer.committedOffsets(OffsetResetStrategy.LATEST),
+                            properties);
+
+            assertThat(startingOffsets)
+                    .containsExactly(
+                            Map.entry(new TopicPartition(topic, 0), expectedStartingOffset));
+            producer.abortTransaction();
+        }
+    }
+
+    private static KafkaProducer<String, Integer> createTransactionalProducer() {
+        Properties properties = new Properties();
+        properties.putAll(KafkaSourceTestEnv.standardProps);
+        properties.putAll(kafkaServer.getIdempotentProducerConfig());
+        properties.putAll(kafkaServer.getTransactionalProducerConfig());
+        properties.setProperty(
+                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        properties.setProperty(
+                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, IntegerSerializer.class.getName());
+        return new KafkaProducer<>(properties);
+    }
+
+    /** Runs the first discovery without any reader and returns the starting offset per split. */
+    private Map<TopicPartition, Long> discoverStartingOffsets(
+            String topic, OffsetsInitializer startingOffsetsInitializer, Properties properties)
+            throws Throwable {
+        try (MockSplitEnumeratorContext<KafkaPartitionSplit> context =
+                        new MockSplitEnumeratorContext<>(NUM_SUBTASKS);
+                KafkaSourceEnumerator enumerator =
+                        createEnumerator(
+                                context,
+                                -1,
+                                startingOffsetsInitializer,
+                                Collections.singleton(topic),
+                                Collections.emptySet(),
+                                Collections.emptySet(),
+                                false,
+                                properties)) {
+            enumerator.start();
+            runOneTimePartitionDiscovery(context);
+            return enumerator.snapshotState(1L).unassignedSplits().stream()
+                    .collect(
+                            Collectors.toMap(
+                                    KafkaPartitionSplit::getTopicPartition,
+                                    KafkaPartitionSplit::getStartingOffset));
         }
     }
 
@@ -916,8 +1058,14 @@ public class KafkaSourceEnumeratorTest {
 
     private static KafkaPartitionSplit createSplit(
             TopicPartition tp, OffsetsInitializer startingOffsetsInitializer) {
-        return new KafkaPartitionSplit(
-                tp, startingOffsetsInitializer.getPartitionOffsets(List.of(tp), retriever).get(tp));
+        long startingOffset =
+                startingOffsetsInitializer.getPartitionOffsets(List.of(tp), retriever).get(tp);
+        if (startingOffset == KafkaPartitionSplit.COMMITTED_OFFSET) {
+            // The enumerator resolves the marker to the offset that setup() committed.
+            assertThat(PRE_EXISTING_TOPICS).contains(tp.topic());
+            startingOffset = KafkaSourceTestEnv.getCommittedOffsets(List.of(tp)).get(tp).offset();
+        }
+        return new KafkaPartitionSplit(tp, startingOffset);
     }
 
     private void verifySplitAssignmentWithPartitions(
