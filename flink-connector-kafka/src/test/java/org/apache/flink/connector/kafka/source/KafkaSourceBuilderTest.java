@@ -122,6 +122,21 @@ public class KafkaSourceBuilderTest {
     }
 
     @Test
+    public void testTopicAutoCreationIsDisabledByDefault() {
+        assertThat(getAllowAutoCreateTopics(getBasicBuilder().build())).isEqualTo("false");
+    }
+
+    @Test
+    public void testTopicAutoCreationUsesExplicitProperty() {
+        KafkaSource<String> kafkaSource =
+                getBasicBuilder()
+                        .setProperty(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "true")
+                        .build();
+
+        assertThat(getAllowAutoCreateTopics(kafkaSource)).isEqualTo("true");
+    }
+
+    @Test
     public void testEnableCommitOnCheckpointWithoutGroupId() {
         assertThatThrownBy(
                         () ->
@@ -337,6 +352,15 @@ public class KafkaSourceBuilderTest {
                 .getConfiguration()
                 .get(
                         ConfigOptions.key(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG)
+                                .stringType()
+                                .noDefaultValue());
+    }
+
+    private String getAllowAutoCreateTopics(KafkaSource<?> kafkaSource) {
+        return kafkaSource
+                .getConfiguration()
+                .get(
+                        ConfigOptions.key(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG)
                                 .stringType()
                                 .noDefaultValue());
     }

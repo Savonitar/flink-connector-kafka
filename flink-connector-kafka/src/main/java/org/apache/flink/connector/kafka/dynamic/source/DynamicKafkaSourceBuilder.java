@@ -268,6 +268,8 @@ public class DynamicKafkaSourceBuilder<T> {
             maybeOverride(KafkaSourceOptions.COMMIT_OFFSETS_ON_CHECKPOINT.key(), "false", false);
         }
         maybeOverride(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false", false);
+        // See KafkaSourceBuilder: the readers must not bring a deleted topic back.
+        maybeOverride(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false", false);
 
         // If the source is bounded, do not run periodic partition discovery.
         maybeOverride(

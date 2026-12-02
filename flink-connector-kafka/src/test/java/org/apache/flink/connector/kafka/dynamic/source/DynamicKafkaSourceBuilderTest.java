@@ -94,6 +94,27 @@ class DynamicKafkaSourceBuilderTest {
                 .isEqualTo("none");
     }
 
+    @Test
+    void testTopicAutoCreationIsDisabledByDefault() {
+        assertThat(
+                        baseBuilder()
+                                .build()
+                                .getProperties()
+                                .getProperty(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG))
+                .isEqualTo("false");
+    }
+
+    @Test
+    void testTopicAutoCreationUsesExplicitProperty() {
+        assertThat(
+                        baseBuilder()
+                                .setProperty(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "true")
+                                .build()
+                                .getProperties()
+                                .getProperty(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG))
+                .isEqualTo("true");
+    }
+
     private DynamicKafkaSourceBuilder<Integer> baseBuilder() {
         return DynamicKafkaSource.<Integer>builder()
                 .setStreamIds(Collections.singleton("stream-1"))

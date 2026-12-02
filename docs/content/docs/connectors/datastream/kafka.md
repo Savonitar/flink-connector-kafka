@@ -252,6 +252,14 @@ Please note that the following keys will be set by the builder:
   happens when a savepoint is restored against a mirror of the topic after a failover: the source
   then reads records from before the starting offsets, which can be late for event-time windows.
   Set ```auto.offset.reset``` to ```latest``` to skip to the end of the log instead.
+- ```allow.auto.create.topics``` is set to ```false``` unless it is explicitly configured, so
+  that the source never creates a topic that it reads. With the default of the Kafka consumer
+  (```true```) and a broker that has ```auto.create.topics.enable``` set, a topic that is deleted
+  while the source reads it would be created again, empty and with the default settings of the
+  broker, by the consumers of the source. With ```false```, the source handles a deleted topic as
+  it does on a broker without automatic topic creation: for a topic list or a partition set, the
+  next partition discovery fails the job, if partition discovery is enabled. Set the property to
+  ```true``` to get the previous behavior.
 - ```partition.discovery.interval.ms``` is overridden to -1 when
   ```setBounded(OffsetsInitializer)``` has been invoked
 

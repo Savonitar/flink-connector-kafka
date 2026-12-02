@@ -400,6 +400,8 @@ public class KafkaSourceBuilder<OUT> {
      *   <li><code>auto.offset.reset</code> is set from {@link
      *       OffsetsInitializer#getAutoOffsetResetStrategy()} for the starting offsets unless
      *       explicitly configured by the user.
+     *   <li><code>allow.auto.create.topics</code> is set to <code>false</code> unless explicitly
+     *       configured by the user, so that the source never creates a topic that it reads.
      *   <li><code>partition.discovery.interval.ms</code> is overridden to -1 when {@link
      *       #setBounded(OffsetsInitializer)} has been invoked.
      * </ul>
@@ -424,6 +426,8 @@ public class KafkaSourceBuilder<OUT> {
      *   <li><code>auto.offset.reset</code> is set from {@link
      *       OffsetsInitializer#getAutoOffsetResetStrategy()} for the starting offsets unless
      *       explicitly configured by the user.
+     *   <li><code>allow.auto.create.topics</code> is set to <code>false</code> unless explicitly
+     *       configured by the user, so that the source never creates a topic that it reads.
      *   <li><code>partition.discovery.interval.ms</code> is overridden to -1 when {@link
      *       #setBounded(OffsetsInitializer)} has been invoked.
      *   <li><code>client.id</code> is overridden to the "client.id.prefix-RANDOM_LONG", or
@@ -483,6 +487,9 @@ public class KafkaSourceBuilder<OUT> {
             maybeOverride(KafkaSourceOptions.COMMIT_OFFSETS_ON_CHECKPOINT.key(), "false", false);
         }
         maybeOverride(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false", false);
+        // A reader keeps the partitions of a deleted topic assigned. A consumer that may create
+        // topics would bring the topic back, empty, on a broker with auto.create.topics.enable.
+        maybeOverride(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false", false);
         String configuredOffsetReset = props.getProperty(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG);
         if (configuredOffsetReset != null) {
             OffsetResetStrategy configuredOffsetResetStrategy =

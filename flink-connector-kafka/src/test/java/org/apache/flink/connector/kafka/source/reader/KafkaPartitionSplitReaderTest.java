@@ -42,12 +42,14 @@ import org.apache.flink.runtime.metrics.groups.InternalSourceReaderMetricGroup;
 import org.apache.flink.runtime.metrics.groups.UnregisteredMetricGroups;
 
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.TopicListing;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.IntegerDeserializer;
 import org.junit.jupiter.api.AfterAll;
@@ -403,6 +405,65 @@ public class KafkaPartitionSplitReaderTest {
                         LongStream.range(logStart, NUM_RECORDS_PER_PARTITION)
                                 .boxed()
                                 .collect(Collectors.toList()));
+    }
+
+    /**
+     * A reader keeps the partition of a deleted topic assigned. With the properties that the
+     * builder sets, its consumer must not make the broker create the topic again.
+     */
+    @Test
+    void testDeletedTopicIsNotCreatedAgain() throws Throwable {
+        final String topic = "DeletedTopicIsNotCreatedAgain";
+        KafkaSourceTestEnv.createTestTopic(topic, 1, 1);
+        try (AdminClient adminClient = KafkaSourceTestEnv.getAdminClient()) {
+            final KafkaPartitionSplitReader reader =
+                    readTopicAndDeleteIt(topic, new Properties(), adminClient);
+            try {
+                // A consumer that may create topics brings the topic back within its first polls
+                // after the delete, see testDeletedTopicIsCreatedAgainIfAllowed.
+                for (int poll = 0; poll < 3; poll++) {
+                    reader.fetch();
+                }
+                assertThat(adminClient.listTopics().names().get()).doesNotContain(topic);
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
+    /**
+     * The property of the user is kept. This test also shows that the broker of this class creates
+     * topics on request, without which {@link #testDeletedTopicIsNotCreatedAgain()} would prove
+     * nothing.
+     */
+    @Test
+    void testDeletedTopicIsCreatedAgainIfAllowed() throws Throwable {
+        final String topic = "DeletedTopicIsCreatedAgainIfAllowed";
+        KafkaSourceTestEnv.createTestTopic(topic, 1, 1);
+        try (AdminClient adminClient = KafkaSourceTestEnv.getAdminClient()) {
+            final Uuid deletedTopicId =
+                    adminClient.listTopics().namesToListings().get().get(topic).topicId();
+            final Properties userProps = new Properties();
+            userProps.setProperty(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "true");
+            final KafkaPartitionSplitReader reader =
+                    readTopicAndDeleteIt(topic, userProps, adminClient);
+            try {
+                fetchUntil(
+                        reader,
+                        () -> {
+                            try {
+                                final TopicListing listing =
+                                        adminClient.listTopics().namesToListings().get().get(topic);
+                                return listing != null && !listing.topicId().equals(deletedTopicId);
+                            } catch (Exception e) {
+                                throw new IllegalStateException("Could not list the topics.", e);
+                            }
+                        },
+                        "The consumer did not create the deleted topic again.");
+            } finally {
+                reader.close();
+            }
+        }
     }
 
     @Test
@@ -807,6 +868,39 @@ public class KafkaPartitionSplitReaderTest {
                 new TestingReaderContext(new Configuration(), sourceReaderMetricGroup),
                 kafkaSourceReaderMetrics,
                 rackId);
+    }
+
+    /**
+     * Returns a reader with the consumer properties that the builder derives from the given ones.
+     * The reader has read the only record of the topic, and the topic was deleted after that.
+     */
+    private KafkaPartitionSplitReader readTopicAndDeleteIt(
+            String topic, Properties userProps, AdminClient adminClient) throws Throwable {
+        final TopicPartition tp = new TopicPartition(topic, 0);
+        KafkaSourceTestEnv.produceToKafka(
+                Collections.singletonList(new ProducerRecord<>(topic, 0, "key", 0)));
+        final KafkaSource<byte[]> source =
+                KafkaSource.<byte[]>builder()
+                        .setBootstrapServers(KafkaSourceTestEnv.brokerConnectionStrings)
+                        .setTopics(topic)
+                        .setDeserializer(
+                                KafkaRecordDeserializationSchema.valueOnly(
+                                        ByteArrayDeserializer.class))
+                        .setProperties(userProps)
+                        // the partition has no records to deliver once the topic is deleted
+                        .setProperty(KafkaSourceOptions.POLL_TIMEOUT_MS.key(), "1000")
+                        .build();
+        final Properties props = new Properties();
+        KafkaSourceTestUtils.getKafkaSourceConfiguration(source).addAllToProperties(props);
+        final KafkaPartitionSplitReader reader =
+                createReader(props, UnregisteredMetricsGroup.createSourceReaderMetricGroup());
+        assignSplit(reader, new KafkaPartitionSplit(tp, 0L));
+        fetchUntil(
+                reader,
+                () -> Long.valueOf(1L).equals(reader.lastKnownPositions.get(tp)),
+                "The record of the topic was not read.");
+        adminClient.deleteTopics(Collections.singleton(topic)).all().get();
+        return reader;
     }
 
     private KafkaPartitionSplitReader createReaderForCommits() {
